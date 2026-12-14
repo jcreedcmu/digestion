@@ -1,18 +1,17 @@
-// Builds the synthetic fixture databases with the stock SQLite WASM build.
-// Usage: node build-fixture.mjs [rowsInA]
-// Writes the whole databases to build/fixture-<pagesize>.db, and for the browser
-// web/db/fixture-<pagesize>/ (manifest.json plus chunk files) and web/db/params.json.
+// Builds the synthetic databases with the stock SQLite WASM build and writes each one,
+// for the browser, as web/db/<name>/manifest.json plus fixed-size chunk files.
+// The example queries in web/index.html use values that exist in this data
+// (N = 150000 rows in a, fixed seed).
 import fs from 'node:fs';
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
-import { chunkFileName } from './web/chunked-backend.js';
+import { chunkFileName } from './web/chunks.js';
 
-const N = Number(process.argv[2] ?? 150000);
+const N = 150000;
 const PAGE_SIZES = [4096, 65536];
 const SEED = 0x5eed1234;
 // Size of each chunk file served to the browser. This is the only place it is set.
 const CHUNK_SIZE = 64 * 1024;
 const OUT = new URL('./web/db/', import.meta.url);
-const BUILD = new URL('./build/', import.meta.url);
 
 function mulberry32(a) {
   return () => {
@@ -49,10 +48,7 @@ function generate(rand) {
 }
 
 const sqlite3 = await sqlite3InitModule();
-const { capi } = sqlite3;
 const data = generate(mulberry32(SEED));
-fs.mkdirSync(OUT, { recursive: true });
-fs.mkdirSync(BUILD, { recursive: true });
 
 for (const pageSize of PAGE_SIZES) {
   const db = new sqlite3.oo1.DB(':memory:');
@@ -63,6 +59,7 @@ for (const pageSize of PAGE_SIZES) {
     CREATE TABLE b (a_id INTEGER NOT NULL REFERENCES a(id), seq INTEGER NOT NULL, qty INTEGER NOT NULL, note TEXT NOT NULL,
                     PRIMARY KEY (a_id, seq));
     CREATE VIRTUAL TABLE a_fts USING fts5(body, content='a', content_rowid='id');
+    CREATE VIRTUAL TABLE a_tri USING fts5(body, content='a', content_rowid='id', tokenize='trigram');
   `);
   db.transaction(() => {
     const sa = db.prepare('INSERT INTO a VALUES (?, ?, ?, ?)');
@@ -71,40 +68,19 @@ for (const pageSize of PAGE_SIZES) {
     const sb = db.prepare('INSERT INTO b VALUES (?, ?, ?, ?)');
     for (const r of data.b) sb.bind(r).stepReset();
     sb.finalize();
-    db.exec("INSERT INTO a_fts(a_fts) VALUES ('rebuild'); INSERT INTO a_fts(a_fts) VALUES ('optimize');");
+    for (const t of ['a_fts', 'a_tri']) db.exec(`INSERT INTO ${t}(${t}) VALUES ('rebuild'); INSERT INTO ${t}(${t}) VALUES ('optimize');`);
   });
   db.exec('VACUUM');
-  const bytes = capi.sqlite3_js_db_export(db.pointer);
-  const name = `fixture-${pageSize / 1024}k`;
-  const file = new URL(`${name}.db`, BUILD);
-  fs.writeFileSync(file, bytes);
+  const bytes = sqlite3.capi.sqlite3_js_db_export(db.pointer);
+  db.close();
 
-  const dir = new URL(`${name}/`, OUT);
+  const dir = new URL(`fixture-${pageSize / 1024}k/`, OUT);
   fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir);
+  fs.mkdirSync(dir, { recursive: true });
   const chunkCount = Math.ceil(bytes.length / CHUNK_SIZE);
   for (let i = 0; i < chunkCount; i++) {
     fs.writeFileSync(new URL(chunkFileName(i), dir), bytes.subarray(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE));
   }
-  fs.writeFileSync(new URL('manifest.json', dir),
-    JSON.stringify({ size: bytes.length, chunkSize: CHUNK_SIZE, chunkCount, pageSize }, null, 2) + '\n');
-
-  const depth = db.selectArrays(`
-    SELECT name, max(length(path) - length(replace(path, '/', ''))) AS levels
-    FROM dbstat WHERE name IN ('a', 'a_name', 'b', 'sqlite_autoindex_b_1', 'a_fts_data')
-    GROUP BY name ORDER BY name`);
-  console.log(`${file.pathname}: ${bytes.length} bytes, page_size ${db.selectValue('PRAGMA page_size')},`,
-    `header bytes 18/19 = ${bytes[18]}/${bytes[19]}, ${chunkCount} chunks of ${CHUNK_SIZE} bytes`);
-  console.log('  B-tree levels:', Object.fromEntries(depth));
-  db.close();
+  fs.writeFileSync(new URL('manifest.json', dir), JSON.stringify({ size: bytes.length, chunkSize: CHUNK_SIZE, pageSize }) + '\n');
+  console.log(`${dir.pathname}: ${bytes.length} bytes, page size ${pageSize}, ${chunkCount} chunks of ${CHUNK_SIZE} bytes`);
 }
-
-// Query parameters chosen so that each query has rows to return.
-const ftsTerm = data.words[400];
-const params = {
-  rows: N, seed: SEED,
-  pointId: Math.floor(N * 0.37), rangeLo: Math.floor(N * 0.5), name: data.a[776][1],
-  joinId: Math.floor(N * 0.81), aggLo: Math.floor(N * 0.1), ftsTerm, sortLo: Math.floor(N * 0.6),
-};
-fs.writeFileSync(new URL('params.json', OUT), JSON.stringify(params, null, 2) + '\n');
-console.log('params', params);

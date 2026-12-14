@@ -1,169 +1,78 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>digestion: sqlite-wasm custom VFS</title>
+<title>digestion: SQLite over static chunk files</title>
 <style>
-  body { font: 14px/1.45 system-ui, sans-serif; margin: 1.5em; }
-  table { border-collapse: collapse; }
-  td, th { padding: 5px 8px; text-align: left; vertical-align: top; border-bottom: 1px solid #ddd; }
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 1.5em; max-width: 80em; }
+  textarea { width: 100%; font: 13px ui-monospace, monospace; }
+  table { border-collapse: collapse; margin-top: 0.5em; font-size: 13px; }
+  td, th { padding: 3px 8px; text-align: left; border-bottom: 1px solid #ddd; vertical-align: top; }
   th { background: #f4f4f4; }
-  td.res { white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 13em; }
-  td.wide { white-space: pre-wrap; font-size: 12px; }
-  .ok { color: #070; font-weight: 600; } .bad { color: #b00; font-weight: 600; } .na { color: #999; }
-  .what { color: #333; max-width: 38em; }
-  code.sql { display: block; font-size: 11px; color: #555; margin-top: 3px; }
-  .sub { font-size: 12px; color: #555; }
-  .section td { background: #fafafa; font-weight: 600; }
-  #info { font-size: 13px; color: #333; }
+  .note { color: #555; }
+  .error { color: #b00; }
 </style>
-<h1>sqlite-wasm custom VFS</h1>
-<p class="what">
-  A Web Worker loads the stock SQLite WASM engine and registers our read-only VFS (<code>vfs.js</code>).
-  Each database is stored as fixed-size chunk files (<code>db/&lt;fixture&gt;/000000.bin</code>, …).
-  For every page SQLite reads, the chunk backend (<code>chunked-backend.js</code>) fetches the chunk file
-  holding it with a blocking request (<code>http-chunks.js</code>). It keeps no cache of its own, so any
-  repeat fetch of a chunk shows whether the browser's HTTP cache served it.
-  The two fixtures hold the same data with 4 KB and 64 KB pages; each is about 72 MiB, and no test reads more than a
-  small part of either. Every query runs on a fresh connection, so its numbers include opening the database and
-  loading the schema (the cost of query 1). Nothing runs until you press a button.
+<h1>SQLite over static chunk files</h1>
+<p class="note">
+  The stock SQLite WASM engine runs in a Web Worker with a read-only VFS whose pages come from fixed-size chunk
+  files, fetched one at a time as queries need them. Each database is about 72 MiB; a targeted query reads a
+  small part of it. SQLite keeps pages it has read in its own cache, so repeating a query may fetch nothing.
+  Tables: <code>a(id, name, score, body)</code> with an index on <code>name</code>,
+  <code>b(a_id, seq, qty, note)</code>, and two full-text indexes on <code>a.body</code>: <code>a_fts</code> (whole words) and <code>a_tri</code> (trigrams: any substring of 3+ characters).
 </p>
-<p><button id="runAll">Run all</button> <span id="info"></span></p>
-<table>
-  <thead><tr><th>#</th><th>Test</th><th>What it does</th><th>4 KB pages</th><th>64 KB pages</th><th></th></tr></thead>
-  <tbody id="rows"></tbody>
-</table>
-<p class="sub">
-  Each result cell shows pass/fail · chunk fetches · bytes over the network · wall time, then where the fetches
-  were served from: the browser's HTTP cache, or the network (split into CDN hits and misses by the
-  <code>X-Cache</code> header, which GitHub Pages sends and <code>serve.py</code> does not).
-  Check 3 (integrity check) reads every page, so it runs only in Node (<code>node stage1.mjs</code>).
-  Check 7 (all three browsers) means running this page in Chrome, Firefox and Safari.
+<p>
+  <label>Database <select id="db">
+    <option value="fixture-4k">4 KB pages (deeper trees)</option>
+    <option value="fixture-64k">64 KB pages</option>
+  </select></label>
+  <label>Example <select id="example"></select></label>
 </p>
+<textarea id="sql" rows="5" spellcheck="false"></textarea>
+<p><button id="run" disabled>Run</button> <span class="note">Ctrl+Enter</span> <span id="status" class="note">Loading engine…</span></p>
+<div id="out"></div>
 <script type="module">
-  const FILES = ['fixture-4k', 'fixture-64k'];
-  const params = await (await fetch('db/params.json')).json();
-  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
-
-  // Row kinds: 'perFile' runs once per fixture; 'single' runs once and spans both columns.
-  const ROWS = [
-    { section: 'Check 1: register the VFS and open the database' },
-    { id: 'open', check: '1', name: 'Open', kind: 'perFile', action: 'open',
-      what: 'Opens the database read-only and immutable through our VFS and reads its page size. Reads only the file header on page 1, which is in chunk 0.' },
-    { section: 'Check 2: each query returns the same rows as a standard in-memory open (expected rows saved by stage 1)' },
-    { id: 'q1', check: '2', name: 'Query 1: schema', kind: 'perFile', action: 'query', n: 1,
-      what: 'Counts the entries in the schema table. The schema sits on page 1, so this is the baseline cost of opening the database and loading the schema.',
-      sql: 'SELECT count(*) FROM sqlite_schema' },
-    { id: 'q2', check: '2', name: 'Query 2: point lookup', kind: 'perFile', action: 'query', n: 2,
-      what: 'Fetches one row of a by primary key: one walk from the root of a\'s table B-tree down to a leaf.',
-      sql: `SELECT * FROM a WHERE id = ${params.pointId}` },
-    { id: 'q3', check: '2', name: 'Query 3: short range', kind: 'perFile', action: 'query', n: 3,
-      what: 'Fetches 101 consecutive rows of a by primary key: one descent, then a run of adjacent leaf pages.',
-      sql: `SELECT id, name FROM a WHERE id BETWEEN ${params.rangeLo} AND ${params.rangeLo + 100} ORDER BY id` },
-    { id: 'q4', check: '2', name: 'Query 4: secondary index', kind: 'perFile', action: 'query', n: 4,
-      what: 'Finds the rows of a with a given name: a descent of the a_name index, then a separate lookup in a\'s table for each of the 11 matches.',
-      sql: `SELECT * FROM a WHERE name = '${params.name}' ORDER BY id` },
-    { id: 'q5', check: '2', name: 'Query 5: join', kind: 'perFile', action: 'query', n: 5,
-      what: 'Fetches one row of a together with its rows in b: a lookup in a, then a descent of b\'s primary key.',
-      sql: `SELECT a.id, a.name, b.seq, b.qty, b.note FROM a JOIN b ON b.a_id = a.id WHERE a.id = ${params.joinId} ORDER BY b.seq` },
-    { id: 'q6', check: '2', name: 'Query 6: grouped aggregate', kind: 'perFile', action: 'query', n: 6,
-      what: 'Counts and sums b\'s rows for each of 501 consecutive a ids: an ordered scan of one range of b\'s primary key.',
-      sql: `SELECT a_id, count(*), sum(qty) FROM b WHERE a_id BETWEEN ${params.aggLo} AND ${params.aggLo + 500} GROUP BY a_id ORDER BY a_id` },
-    { id: 'q7', check: '2', name: 'Query 7: full-text search', kind: 'perFile', action: 'query', n: 7,
-      what: `Finds the rowids of a whose body contains the word "${params.ftsTerm}". FTS5 reads that word's list of matches from its a_fts_data table, not from a.`,
-      sql: `SELECT rowid FROM a_fts WHERE a_fts MATCH '${params.ftsTerm}' ORDER BY rowid` },
-    { id: 'q8', check: '2', name: 'Query 8: unindexed sort', kind: 'perFile', action: 'query', n: 8,
-      what: 'Fetches 101 rows of a by primary key range and sorts them by score, which has no index. Shows the sort runs in memory and needs no temporary file, which our VFS would refuse.',
-      sql: `SELECT id, score FROM a WHERE id BETWEEN ${params.sortLo} AND ${params.sortLo + 100} ORDER BY score, id` },
-    { section: 'Checks 4 to 6: error handling and environment' },
-    { id: 'ro', check: '4', name: 'Writes refused', kind: 'perFile', action: 'readonly',
-      what: 'Tries CREATE TABLE. Passes if SQLite fails with SQLITE_READONLY.' },
-    { id: 'fail', check: '5', name: 'Backend failure', kind: 'perFile', action: 'failure',
-      what: 'Makes the backend throw during a point lookup near the end of a, expects an SQLite I/O error, then repeats the lookup on the same connection and expects the right row.' },
-    { id: 'block', check: '6', name: 'No special headers', kind: 'single', action: 'block', file: 'fixture-4k',
-      what: 'Runs point lookups in the worker for half a second (4 KB file) while this page counts 50 ms timer ticks. Passes if the page is not cross-origin isolated and the timer kept ticking.' },
-    { section: 'Check 8: chunk files from the host' },
-    { id: 'chunks', check: '8', name: 'Chunk responses', kind: 'single', action: 'chunks',
-      what: 'Inspects every chunk fetch made so far on this page: each must be 200 with the chunk\'s expected length. Also reports cache and CDN behaviour, response headers, and how many distinct chunks of each file have been fetched. Run it after the other tests.' },
+  // The literal values match data that build-fixture.mjs generates.
+  const EXAMPLES = [
+    ['Tables and indexes', 'SELECT type, name, tbl_name FROM sqlite_schema ORDER BY name'],
+    ['Point lookup by primary key', 'SELECT * FROM a WHERE id = 55500'],
+    ['Short range by primary key', 'SELECT id, name FROM a WHERE id BETWEEN 75000 AND 75100 ORDER BY id'],
+    ['Secondary index lookup', "SELECT * FROM a WHERE name = 'gunejo ruru' ORDER BY id"],
+    ['Join', 'SELECT a.id, a.name, b.seq, b.qty, b.note FROM a JOIN b ON b.a_id = a.id WHERE a.id = 121500 ORDER BY b.seq'],
+    ['Grouped aggregate over a key range', 'SELECT a_id, count(*), sum(qty) FROM b WHERE a_id BETWEEN 15000 AND 15500 GROUP BY a_id ORDER BY a_id'],
+    ['Full-text search', "SELECT rowid, snippet(a_fts, 0, '[', ']', '…', 8) FROM a_fts WHERE a_fts MATCH 'guti' ORDER BY rowid LIMIT 50"],
+    ['Substring search (trigram index)', "SELECT rowid, snippet(a_tri, 0, '[', ']', '…', 8) FROM a_tri WHERE a_tri MATCH '\"vosanene neti k\"' ORDER BY rowid LIMIT 50"],
+    ['Sort by an unindexed column', 'SELECT id, score FROM a WHERE id BETWEEN 90000 AND 90100 ORDER BY score, id'],
+    ['Query plan', "EXPLAIN QUERY PLAN SELECT * FROM a WHERE name = 'gunejo ruru'"],
+    ['Write (refused: read-only)', 'CREATE TABLE z(x)'],
   ];
 
-  const tbody = document.getElementById('rows');
-  for (const r of ROWS) {
-    const tr = document.createElement('tr');
-    if (r.section) { tr.className = 'section'; tr.innerHTML = `<td colspan="6">${esc(r.section)}</td>`; tbody.append(tr); continue; }
-    const cells = r.kind === 'perFile'
-      ? FILES.map((f) => `<td class="res" id="${r.id}-${f}"><span class="na">not run</span></td>`).join('')
-      : `<td class="res wide" colspan="2" id="${r.id}"><span class="na">not run</span></td>`;
-    tr.innerHTML = `<td>${r.check}</td><td><b>${esc(r.name)}</b></td>
-      <td class="what">${esc(r.what)}${r.sql ? `<code class="sql">${esc(r.sql)}</code>` : ''}</td>
-      ${cells}<td><button>Run</button></td>`;
-    tr.querySelector('button').onclick = () => runRow(r);
-    tbody.append(tr);
-  }
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+  $('example').innerHTML = EXAMPLES.map(([label], i) => `<option value="${i}">${esc(label)}</option>`).join('');
+  $('example').onchange = () => { $('sql').value = EXAMPLES[$('example').value][1]; };
+  $('example').onchange();
 
-  // Worker plumbing: one outstanding request at a time.
   const worker = new Worker('worker.js', { type: 'module' });
-  let nextId = 0, pending = null, busy = false, busyTicks = 0;
-  setInterval(() => { if (busy) busyTicks++; }, 50);
-  worker.onmessage = ({ data: m }) => {
-    if (m.type === 'busy') { busy = m.on; return; }
-    pending?.(m);
+  worker.onerror = (e) => { $('status').textContent = `Worker error: ${e.message}`; };
+  worker.onmessage = ({ data: r }) => {
+    if (r.failed) { $('status').textContent = r.failed; return; }
+    if (r.ready) { $('status').textContent = r.ready; $('run').disabled = false; return; }
+    $('run').disabled = false;
+    const kib = (b) => `${(b / 1024).toFixed(0)} KiB`;
+    const cdn = r.cdnHit || r.cdnMiss ? ` (CDN hit ${r.cdnHit}, miss ${r.cdnMiss})` : '';
+    $('status').textContent = `${r.error ? 'Error' : `${r.rowCount} rows`} · ${r.ms} ms · ${r.pageReads} page reads · ` +
+      `${r.fetches} chunk fetches: ${r.browserCache} from browser cache, ${r.fetches - r.browserCache} from network${cdn} · ` +
+      `${kib(r.networkBytes)} downloaded`;
+    if (r.error) { $('out').innerHTML = `<p class="error">${esc(r.error)}</p>`; return; }
+    const more = r.rowCount > r.rows.length ? `<p class="note">Showing the first ${r.rows.length} rows.</p>` : '';
+    $('out').innerHTML = `<table><tr>${r.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr>` +
+      r.rows.map((row) => `<tr>${row.map((v) => `<td>${esc(v ?? 'NULL')}</td>`).join('')}</tr>`).join('') + `</table>${more}`;
   };
-  worker.onerror = (e) => pending?.({ ok: false, detail: `worker error: ${e.message}` });
-  const call = (msg) => new Promise((resolve) => { pending = resolve; worker.postMessage({ id: nextId++, ...msg }); });
 
-  let started = false;
-  async function ensureInit() {
-    if (started) return;
-    started = true;
-    document.getElementById('info').textContent = 'Loading engine…';
-    const r = await call({ action: 'init' });
-    const i = r.info ?? {};
-    document.getElementById('info').textContent = r.ok
-      ? `SQLite ${i.sqliteVersion}, engine ready ${i.engineReadyMs} ms after worker start, ` +
-        `sqlite3.wasm ${(i.wasmDecodedBytes / 1024).toFixed(0)} KiB (${(i.wasmTransferBytes / 1024).toFixed(0)} KiB transferred), ` +
-        `chunk size ${(i.chunkSize / 1024).toFixed(0)} KiB, crossOriginIsolated = ${self.crossOriginIsolated}`
-      : r.detail;
+  function run() {
+    if ($('run').disabled) return;
+    $('run').disabled = true;
+    $('status').textContent = 'Running…';
+    worker.postMessage({ db: $('db').value, sql: $('sql').value });
   }
-
-  const fmtBytes = (b) => b >= 1048576 ? `${(b / 1048576).toFixed(1)} MiB` : `${(b / 1024).toFixed(0)} KiB`;
-  const show = (cell, r) => {
-    const verdict = `<span class="${r.ok ? 'ok' : 'bad'}">${r.ok ? 'PASS' : 'FAIL'}</span>`;
-    let nums = '', where = '';
-    if (r.fetches !== undefined) {
-      nums = ` · ${r.fetches} fetches · ${fmtBytes(r.networkBytes)} · ${r.ms} ms`;
-      where = `browser cache ${r.browserCache} · network ${r.network}` +
-        (r.cdnHit || r.cdnMiss ? ` (CDN hit ${r.cdnHit}, miss ${r.cdnMiss})` : '') +
-        (r.unknownCache ? ` · ${r.unknownCache} unknown` : '');
-    }
-    cell.innerHTML = `${verdict}${nums}<div class="sub">${esc(where)}</div><div class="sub">${esc(r.detail)}</div>`;
-  };
-
-  let running = false;
-  async function runRow(r) {
-    if (running) return;
-    running = true;
-    try {
-      await ensureInit();
-      if (r.kind === 'perFile') {
-        for (const f of FILES) {
-          const cell = document.getElementById(`${r.id}-${f}`);
-          cell.innerHTML = '<span class="na">running…</span>';
-          show(cell, await call({ action: r.action, file: f, n: r.n }));
-        }
-      } else {
-        const cell = document.getElementById(r.id);
-        cell.innerHTML = '<span class="na">running…</span>';
-        busyTicks = 0;
-        const res = await call({ action: r.action, file: r.file });
-        if (r.action === 'block') {
-          res.ok = res.ok && !self.crossOriginIsolated && busyTicks > 0;
-          res.detail += `; worker blocked ${res.busyMs} ms; page timer ticked ${busyTicks} times; crossOriginIsolated = ${self.crossOriginIsolated}`;
-        }
-        show(cell, res);
-      }
-    } finally { running = false; }
-  }
-
-  document.getElementById('runAll').onclick = async () => {
-    for (const r of ROWS) if (!r.section) await runRow(r);
-  };
+  $('run').onclick = run;
+  $('sql').onkeydown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) run(); };
 </script>

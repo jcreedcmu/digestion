@@ -106,3 +106,17 @@ is not yet worked out (possibly edge cache expiry, since responses carry `max-ag
 requests reaching different cache nodes). Also check `X-Served-By`, `X-Cache-Hits` and
 `Age` when investigating.
 
+
+=== How do you do a substring search with an FTS5 trigram index, and what does it cost?
+@id: fts5-trigram
+@tag: sqlite-wasm, fts5, performance
+
+Table: `CREATE VIRTUAL TABLE a_tri USING fts5(body, content='a', content_rowid='id', tokenize='trigram')`.
+- Quote the substring: `MATCH '"vosanene neti k"'` finds it exactly (1 row, same as a `LIKE` scan).
+  Unquoted, `MATCH 'vosanene neti k'` treats each word as a separate condition and returns rows
+  that don't contain the substring.
+- `body LIKE '%...%'` on the trigram table also uses the index (`EXPLAIN QUERY PLAN` shows
+  `SCAN a_tri VIRTUAL TABLE INDEX 0:L0`).
+- `snippet()` highlights trigram matches oddly (e.g. `…sanene net…`).
+- Size on the fixture (150k rows, ~38 MiB table `a`): `a_tri_data` is 83 MiB, against 13 MiB for
+  the word-based `a_fts_data`. The database grew from 72 to 157 MiB.

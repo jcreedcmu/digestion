@@ -1,4 +1,3 @@
 node_modules/
-build/
 web/db/
 web/sqlite-wasm/

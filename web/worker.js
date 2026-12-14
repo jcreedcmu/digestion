@@ -1,13 +1,14 @@
 // Runs one test at a time on request from the page.
-// Request:  {id, action, file?}
-// Reply:    {id, ok, detail, requests, bytes, ms}   (plus {type:'busy', on} during 'block')
-// Every database read is a targeted range request; nothing downloads a database in full.
+// Request:  {id, action, file?, n?}
+// Reply:    {id, ok, detail, ...fetch stats}   (plus {type:'busy', on} during 'block')
+// Every database read fetches only the chunk files it covers; nothing downloads a database in full.
 import sqlite3InitModule from './sqlite-wasm/index.mjs';
 import { installReadOnlyVfs } from './vfs.js';
-import { HttpBackend } from './http-backend.js';
+import { ChunkedBackend } from './chunked-backend.js';
+import { httpChunkFetcher } from './http-chunks.js';
 import { querySet, probeQuery, runQuery } from './queries.js';
 
-const FILES = ['fixture-4k.db', 'fixture-64k.db'];
+const FILES = ['fixture-4k', 'fixture-64k'];
 const same = (rows, want) => JSON.stringify(rows) === JSON.stringify(want);
 let S;
 
@@ -17,35 +18,50 @@ async function init() {
   const wasm = performance.getEntriesByType('resource').find((e) => e.name.endsWith('sqlite3.wasm'));
   const params = await (await fetch('db/params.json')).json();
   const expected = await (await fetch('db/expected.json')).json();
-  const backends = {}, failSwitch = {};
+  const logs = {}, backends = {}, failSwitch = {};
   for (const file of FILES) {
-    const http = backends[file] = new HttpBackend(`db/${file}`);
+    const manifest = await (await fetch(`db/${file}/manifest.json`)).json();
+    const log = logs[file] = [];
+    const backend = backends[file] = new ChunkedBackend(manifest, httpChunkFetcher(`db/${file}`, log));
     const sw = failSwitch[file] = { fail: false };
     installReadOnlyVfs(sqlite3, `http-${file}`, {
-      size: () => http.size(),
-      read: (o, n) => { if (sw.fail) throw new Error('simulated backend failure'); return http.read(o, n); },
+      size: () => backend.size(),
+      read: (o, n) => { if (sw.fail) throw new Error('simulated backend failure'); return backend.read(o, n); },
     });
   }
-  backends.norange = new HttpBackend('/norange/db/tiny.db');
-  installReadOnlyVfs(sqlite3, 'http-norange', backends.norange);
   return {
-    sqlite3, params, expected, backends, failSwitch,
+    sqlite3, params, expected, logs, backends, failSwitch,
     queries: querySet(params), probe: probeQuery(params),
     info: {
       sqliteVersion: sqlite3.version.libVersion, engineReadyMs,
       wasmTransferBytes: wasm?.transferSize, wasmDecodedBytes: wasm?.decodedBodySize,
+      chunkSize: backends[FILES[0]].manifest.chunkSize,
     },
   };
 }
 
 const openVfs = (vfs) => new S.sqlite3.oo1.DB({ filename: 'file:fixture.db?immutable=1', flags: 'r', vfs });
 
-// Runs fn and reports the range requests it made against one backend.
-function measure(backendKey, fn) {
-  const log = S.backends[backendKey].log, start = log.length, t0 = performance.now();
+// Classifies chunk fetches: served by the browser's HTTP cache, or from the network
+// (split by the CDN's X-Cache header when present).
+function fetchStats(entries) {
+  const net = entries.filter((e) => e.browserCache !== true);
+  const xc = (v) => net.filter((e) => (e.xCache ?? '').toUpperCase().includes(v)).length;
+  return {
+    fetches: entries.length,
+    browserCache: entries.filter((e) => e.browserCache === true).length,
+    unknownCache: entries.filter((e) => e.browserCache === null).length,
+    network: net.length,
+    networkBytes: net.reduce((s, e) => s + e.length, 0),
+    cdnHit: xc('HIT'), cdnMiss: xc('MISS'),
+  };
+}
+
+// Runs fn and reports the chunk fetches it made for one fixture.
+function measure(file, fn) {
+  const log = S.logs[file], start = log.length, t0 = performance.now();
   const out = fn();
-  const entries = log.slice(start);
-  return { ...out, requests: entries.length, bytes: entries.reduce((s, e) => s + e.length, 0), ms: Math.round(performance.now() - t0) };
+  return { ...out, ...fetchStats(log.slice(start)), ms: Math.round(performance.now() - t0) };
 }
 
 const ACTIONS = {
@@ -63,9 +79,10 @@ const ACTIONS = {
   query: (file, n) => measure(file, () => {
     const db = openVfs(`http-${file}`);
     try {
+      const reads0 = S.backends[file].reads;
       const rows = runQuery(db, S.queries.find((q) => q.n === n));
       const ok = same(rows, S.expected[file][`q${n}`]);
-      return { ok, detail: `${rows.length} rows${ok ? '' : ', differs from expected'}` };
+      return { ok, detail: `${rows.length} rows, ${S.backends[file].reads - reads0} page reads${ok ? '' : ', differs from expected'}` };
     } finally { db.close(); }
   }),
 
@@ -89,14 +106,6 @@ const ACTIONS = {
     } finally { db.close(); }
   }),
 
-  norange: () => measure('norange', () => {
-    let err;
-    try { const d = openVfs('http-norange'); try { runQuery(d, { sql: 'SELECT * FROM a' }); } finally { d.close(); } } catch (e) { err = e; }
-    const statuses = [...new Set(S.backends.norange.log.map((e) => e.status))];
-    const ok = err && (err.resultCode & 0xff) === S.sqlite3.capi.SQLITE_IOERR && statuses.includes(200) && !statuses.includes(206);
-    return { ok, detail: `${err ? err.message.replace(/^.*: /, '') : 'no error'}; HTTP statuses seen: ${statuses}` };
-  }),
-
   block: (file) => measure(file, () => {
     const db = openVfs(`http-${file}`);
     self.postMessage({ type: 'busy', on: true });
@@ -112,23 +121,26 @@ const ACTIONS = {
     return { ok: true, detail: `${lookups} point lookups`, busyMs };
   }),
 
-  ranges: () => {
-    const entries = FILES.flatMap((f) => S.backends[f].log);
-    const bad = entries.filter((e) => e.status !== 206 || e.length !== e.last - e.first + 1 ||
-      e.contentRange !== `bytes ${e.first}-${e.last}/${e.contentRange?.split('/')[1]}` || e.contentEncoding);
-    const times = entries.map((e) => e.ms).sort((a, b) => a - b);
+  chunks: () => {
+    const entries = FILES.flatMap((f) => S.logs[f]);
+    const bad = entries.filter((e) => e.status !== 200);
+    const st = fetchStats(entries);
+    const netTimes = entries.filter((e) => e.browserCache !== true).map((e) => e.ms).sort((a, b) => a - b);
     const first = entries[0] ?? {};
     const httpVersion = performance.getEntriesByType('resource').find((e) => e.name.includes('/db/fixture'))?.nextHopProtocol;
+    const encodings = [...new Set(entries.map((e) => e.contentEncoding ?? 'none'))].join(', ');
     const fetched = FILES.map((f) => {
-      const b = S.backends[f], bytes = b.log.reduce((s, e) => s + e.length, 0);
-      return `${f}: ${(bytes / 1024).toFixed(0)} KiB of ${(b.size() / 1048576).toFixed(1)} MiB (${(100 * bytes / b.size()).toFixed(3)}%)`;
+      const m = S.backends[f].manifest, distinct = new Set(S.logs[f].map((e) => e.chunk)).size;
+      return `${f}: ${distinct} distinct chunks of ${m.chunkCount} (${(100 * distinct / m.chunkCount).toFixed(2)}%)`;
     });
     return {
       ok: entries.length > 0 && bad.length === 0,
       detail: [
-        `${entries.length} range requests so far, ${bad.length} bad` + (bad.length ? `: ${JSON.stringify(bad[0])}` : ''),
-        entries.length ? `per request: median ${times[times.length >> 1].toFixed(1)} ms, max ${times.at(-1).toFixed(1)} ms` : '',
-        `HTTP version ${httpVersion ?? 'unknown'}; Cache-Control ${first.cacheControl}; ETag ${first.etag}; Last-Modified ${first.lastModified}`,
+        `${entries.length} chunk fetches so far, ${bad.length} not 200` + (bad.length ? `: ${JSON.stringify(bad[0])}` : ''),
+        `browser cache ${st.browserCache}, network ${st.network} (CDN hit ${st.cdnHit}, CDN miss ${st.cdnMiss})` +
+          (st.unknownCache ? `, ${st.unknownCache} with no timing entry` : ''),
+        netTimes.length ? `per network fetch: median ${netTimes[netTimes.length >> 1].toFixed(1)} ms, max ${netTimes.at(-1).toFixed(1)} ms` : '',
+        `HTTP version ${httpVersion ?? 'unknown'}; Cache-Control ${first.cacheControl}; ETag ${first.etag}; Last-Modified ${first.lastModified}; Content-Encoding ${encodings}`,
         ...fetched,
       ].filter(Boolean).join('\n'),
     };

@@ -6,7 +6,7 @@
   table { border-collapse: collapse; }
   td, th { padding: 5px 8px; text-align: left; vertical-align: top; border-bottom: 1px solid #ddd; }
   th { background: #f4f4f4; }
-  td.res { white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 11em; }
+  td.res { white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 13em; }
   td.wide { white-space: pre-wrap; font-size: 12px; }
   .ok { color: #070; font-weight: 600; } .bad { color: #b00; font-weight: 600; } .na { color: #999; }
   .what { color: #333; max-width: 38em; }
@@ -17,9 +17,12 @@
 </style>
 <h1>sqlite-wasm custom VFS</h1>
 <p class="what">
-  A Web Worker loads the stock SQLite WASM engine and registers our read-only VFS (<code>vfs.js</code>),
-  which reads database pages with blocking HTTP range requests (<code>http-backend.js</code>), one request per page.
-  The two fixtures hold the same data with 4 KB and 64 KB pages; each is about 75 MB, and no test reads more than a
+  A Web Worker loads the stock SQLite WASM engine and registers our read-only VFS (<code>vfs.js</code>).
+  Each database is stored as fixed-size chunk files (<code>db/&lt;fixture&gt;/000000.bin</code>, …).
+  For every page SQLite reads, the chunk backend (<code>chunked-backend.js</code>) fetches the chunk file
+  holding it with a blocking request (<code>http-chunks.js</code>). It keeps no cache of its own, so any
+  repeat fetch of a chunk shows whether the browser's HTTP cache served it.
+  The two fixtures hold the same data with 4 KB and 64 KB pages; each is about 72 MiB, and no test reads more than a
   small part of either. Every query runs on a fresh connection, so its numbers include opening the database and
   loading the schema (the cost of query 1). Nothing runs until you press a button.
 </p>
@@ -29,14 +32,14 @@
   <tbody id="rows"></tbody>
 </table>
 <p class="sub">
-  Each result cell shows: pass/fail · range requests · bytes fetched · wall time.
-  On hosts that let the browser cache responses, a second run can be served from cache and look faster.
+  Each result cell shows pass/fail · chunk fetches · bytes over the network · wall time, then where the fetches
+  were served from: the browser's HTTP cache, or the network (split into CDN hits and misses by the
+  <code>X-Cache</code> header, which GitHub Pages sends and <code>serve.py</code> does not).
   Check 3 (integrity check) reads every page, so it runs only in Node (<code>node stage1.mjs</code>).
-  Check 8 (all three browsers) means running this page in Chrome, Firefox and Safari.
+  Check 7 (all three browsers) means running this page in Chrome, Firefox and Safari.
 </p>
 <script type="module">
-  const FILES = ['fixture-4k.db', 'fixture-64k.db'];
-  const LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  const FILES = ['fixture-4k', 'fixture-64k'];
   const params = await (await fetch('db/params.json')).json();
   const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
 
@@ -44,7 +47,7 @@
   const ROWS = [
     { section: 'Check 1: register the VFS and open the database' },
     { id: 'open', check: '1', name: 'Open', kind: 'perFile', action: 'open',
-      what: 'Opens the file read-only and immutable through our VFS and reads its page size. Reads only the file header on page 1.' },
+      what: 'Opens the database read-only and immutable through our VFS and reads its page size. Reads only the file header on page 1, which is in chunk 0.' },
     { section: 'Check 2: each query returns the same rows as a standard in-memory open (expected rows saved by stage 1)' },
     { id: 'q1', check: '2', name: 'Query 1: schema', kind: 'perFile', action: 'query', n: 1,
       what: 'Counts the entries in the schema table. The schema sits on page 1, so this is the baseline cost of opening the database and loading the schema.',
@@ -70,18 +73,16 @@
     { id: 'q8', check: '2', name: 'Query 8: unindexed sort', kind: 'perFile', action: 'query', n: 8,
       what: 'Fetches 101 rows of a by primary key range and sorts them by score, which has no index. Shows the sort runs in memory and needs no temporary file, which our VFS would refuse.',
       sql: `SELECT id, score FROM a WHERE id BETWEEN ${params.sortLo} AND ${params.sortLo + 100} ORDER BY score, id` },
-    { section: 'Checks 4 to 7: error handling and environment' },
+    { section: 'Checks 4 to 6: error handling and environment' },
     { id: 'ro', check: '4', name: 'Writes refused', kind: 'perFile', action: 'readonly',
       what: 'Tries CREATE TABLE. Passes if SQLite fails with SQLITE_READONLY.' },
     { id: 'fail', check: '5', name: 'Backend failure', kind: 'perFile', action: 'failure',
       what: 'Makes the backend throw during a point lookup near the end of a, expects an SQLite I/O error, then repeats the lookup on the same connection and expects the right row.' },
-    { id: 'norange', check: '6', name: 'Server ignores Range', kind: 'single', action: 'norange',
-      what: 'Opens /norange/db/tiny.db, where serve.py answers every request with 200 and the whole file. Passes if the open fails with an I/O error. Only meaningful against serve.py (stage 2).' },
-    { id: 'block', check: '7', name: 'No special headers', kind: 'single', action: 'block', file: 'fixture-4k.db',
+    { id: 'block', check: '6', name: 'No special headers', kind: 'single', action: 'block', file: 'fixture-4k',
       what: 'Runs point lookups in the worker for half a second (4 KB file) while this page counts 50 ms timer ticks. Passes if the page is not cross-origin isolated and the timer kept ticking.' },
-    { section: 'Check 9: range responses from the host' },
-    { id: 'ranges', check: '9', name: 'Range responses', kind: 'single', action: 'ranges',
-      what: 'Inspects every range request made so far on this page: each must be 206 with the requested length, a matching Content-Range and no Content-Encoding. Also reports response headers and how much of each file has been fetched. Run it after the other tests.' },
+    { section: 'Check 8: chunk files from the host' },
+    { id: 'chunks', check: '8', name: 'Chunk responses', kind: 'single', action: 'chunks',
+      what: 'Inspects every chunk fetch made so far on this page: each must be 200 with the chunk\'s expected length. Also reports cache and CDN behaviour, response headers, and how many distinct chunks of each file have been fetched. Run it after the other tests.' },
   ];
 
   const tbody = document.getElementById('rows');
@@ -119,15 +120,21 @@
     document.getElementById('info').textContent = r.ok
       ? `SQLite ${i.sqliteVersion}, engine ready ${i.engineReadyMs} ms after worker start, ` +
         `sqlite3.wasm ${(i.wasmDecodedBytes / 1024).toFixed(0)} KiB (${(i.wasmTransferBytes / 1024).toFixed(0)} KiB transferred), ` +
-        `crossOriginIsolated = ${self.crossOriginIsolated}`
+        `chunk size ${(i.chunkSize / 1024).toFixed(0)} KiB, crossOriginIsolated = ${self.crossOriginIsolated}`
       : r.detail;
   }
 
   const fmtBytes = (b) => b >= 1048576 ? `${(b / 1048576).toFixed(1)} MiB` : `${(b / 1024).toFixed(0)} KiB`;
   const show = (cell, r) => {
     const verdict = `<span class="${r.ok ? 'ok' : 'bad'}">${r.ok ? 'PASS' : 'FAIL'}</span>`;
-    const nums = r.requests !== undefined ? ` · ${r.requests} req · ${fmtBytes(r.bytes)} · ${r.ms} ms` : '';
-    cell.innerHTML = `${verdict}${nums}<div class="sub">${esc(r.detail)}</div>`;
+    let nums = '', where = '';
+    if (r.fetches !== undefined) {
+      nums = ` · ${r.fetches} fetches · ${fmtBytes(r.networkBytes)} · ${r.ms} ms`;
+      where = `browser cache ${r.browserCache} · network ${r.network}` +
+        (r.cdnHit || r.cdnMiss ? ` (CDN hit ${r.cdnHit}, miss ${r.cdnMiss})` : '') +
+        (r.unknownCache ? ` · ${r.unknownCache} unknown` : '');
+    }
+    cell.innerHTML = `${verdict}${nums}<div class="sub">${esc(where)}</div><div class="sub">${esc(r.detail)}</div>`;
   };
 
   let running = false;
@@ -144,10 +151,6 @@
         }
       } else {
         const cell = document.getElementById(r.id);
-        if (r.action === 'norange' && !LOCAL) {
-          cell.innerHTML = '<span class="na">not applicable: needs serve.py on localhost (stage 2)</span>';
-          return;
-        }
         cell.innerHTML = '<span class="na">running…</span>';
         busyTicks = 0;
         const res = await call({ action: r.action, file: r.file });

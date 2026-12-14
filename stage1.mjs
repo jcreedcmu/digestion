@@ -1,11 +1,14 @@
-// Stage 1: the VFS in Node with a synchronous local-file backend.
-// Runs checks 1-5 from PLAN.md for each fixture and records backend reads per query.
+// Stage 1: the VFS in Node, with the chunk backend reading local chunk files.
+// Runs checks 1-5 from PLAN.md for each fixture, records backend reads and chunk fetches
+// per query, and writes web/db/expected.json for the browser stages.
 import fs from 'node:fs';
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
 import { installReadOnlyVfs } from './web/vfs.js';
+import { ChunkedBackend, chunkFileName } from './web/chunked-backend.js';
 import { querySet, probeQuery, runQuery } from './web/queries.js';
 
 const DB_DIR = new URL('./web/db/', import.meta.url);
+const BUILD = new URL('./build/', import.meta.url);
 const params = JSON.parse(fs.readFileSync(new URL('params.json', DB_DIR)));
 const queries = querySet(params);
 const probe = probeQuery(params);
@@ -14,17 +17,16 @@ const expected = {};
 const sqlite3 = await sqlite3InitModule();
 const { capi, wasm, oo1 } = sqlite3;
 
-// Local-file backend with a read counter and a failure switch.
-class FileBackend {
-  constructor(path) { this.fd = fs.openSync(path, 'r'); this.bytes = fs.fstatSync(this.fd).size; this.reads = 0; this.fail = false; }
-  size() { return this.bytes; }
-  read(offset, length) {
-    this.reads++;
-    if (this.fail) throw new Error('simulated backend failure');
-    const buf = Buffer.alloc(Math.max(0, Math.min(length, this.bytes - offset)));
-    const n = fs.readSync(this.fd, buf, 0, buf.length, offset);
-    return new Uint8Array(buf.buffer, buf.byteOffset, n);
-  }
+// Chunk backend over local chunk files, with a fetch counter and a failure switch.
+function localChunkedBackend(dir) {
+  const manifest = JSON.parse(fs.readFileSync(new URL('manifest.json', dir)));
+  const counter = { fetches: 0, fail: false };
+  const backend = new ChunkedBackend(manifest, (i) => {
+    counter.fetches++;
+    if (counter.fail) throw new Error('simulated backend failure');
+    return new Uint8Array(fs.readFileSync(new URL(chunkFileName(i), dir)));
+  });
+  return { backend, counter };
 }
 
 function openMemory(bytes) {
@@ -40,10 +42,11 @@ const openVfs = (vfsName) => new oo1.DB({ filename: 'file:fixture.db?immutable=1
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok }); console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  ' + detail : ''}`); };
 
-for (const file of fs.readdirSync(DB_DIR).filter((f) => /^fixture-.*\.db$/.test(f)).sort()) {
+const fixtures = fs.readdirSync(DB_DIR).filter((f) => fs.existsSync(new URL(`${f}/manifest.json`, DB_DIR))).sort();
+for (const file of fixtures) {
   console.log(`\n== ${file}`);
-  const path = new URL(file, DB_DIR);
-  const backend = new FileBackend(path);
+  const path = new URL(`${file}.db`, BUILD);
+  const { backend, counter } = localChunkedBackend(new URL(`${file}/`, DB_DIR));
   const vfsName = `ro-${file}`;
   const stats = installReadOnlyVfs(sqlite3, vfsName, backend);
 
@@ -54,7 +57,7 @@ for (const file of fs.readdirSync(DB_DIR).filter((f) => /^fixture-.*\.db$/.test(
     check('1 register + open', capi.sqlite3_js_vfs_list().includes(vfsName) && runQuery(db, queries[0])[0][0] > 0);
   } catch (e) { check('1 register + open', false, e.message); continue; }
 
-  // Check 2: identical results to an in-memory standard open.
+  // Check 2: identical results to an in-memory standard open of the unchunked file.
   const mem = openMemory(fs.readFileSync(path));
   const mismatches = [];
   const exp = expected[file] = { probe: runQuery(mem, probe) };
@@ -79,25 +82,27 @@ for (const file of fs.readdirSync(DB_DIR).filter((f) => /^fixture-.*\.db$/.test(
   db.close();
   db = openVfs(vfsName);
   runQuery(db, queries[0]);
-  backend.fail = true;
+  counter.fail = true;
   let err;
   try { runQuery(db, probe); } catch (e) { err = e; }
-  backend.fail = false;
+  counter.fail = false;
   const recovered = JSON.stringify(runQuery(db, probe)) === JSON.stringify(exp.probe);
   check('5 backend failure -> IOERR, then recovers', err && (err.resultCode & 0xff) === capi.SQLITE_IOERR && recovered,
     err ? `${err.resultCode}: ${err.message}` : 'no error raised');
   db.close();
 
-  // Recorded: backend reads per query on a fresh connection (includes open + schema load).
+  // Recorded: backend reads and chunk fetches per query on a fresh connection
+  // (includes open + schema load).
   const counts = {};
   for (const q of queries) {
     const c = openVfs(vfsName);
     backend.reads = 0;
+    counter.fetches = 0;
     runQuery(c, q);
-    counts[`q${q.n}`] = backend.reads;
+    counts[`q${q.n}`] = `${backend.reads} reads / ${counter.fetches} chunk fetches`;
     c.close();
   }
-  console.log('  reads per query (fresh connection):', counts);
+  console.log(`  chunk size ${backend.manifest.chunkSize}; per query on a fresh connection:`, counts);
   console.log('  refused opens:', stats.refusedOpens.length ? stats.refusedOpens : 'none');
 }
 

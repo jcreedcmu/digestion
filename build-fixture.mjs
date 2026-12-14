@@ -1,13 +1,18 @@
 // Builds the synthetic fixture databases with the stock SQLite WASM build.
 // Usage: node build-fixture.mjs [rowsInA]
-// Writes web/db/fixture-<pagesize>.db, web/db/tiny.db and web/db/params.json.
+// Writes the whole databases to build/fixture-<pagesize>.db, and for the browser
+// web/db/fixture-<pagesize>/ (manifest.json plus chunk files) and web/db/params.json.
 import fs from 'node:fs';
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
+import { chunkFileName } from './web/chunked-backend.js';
 
 const N = Number(process.argv[2] ?? 150000);
 const PAGE_SIZES = [4096, 65536];
 const SEED = 0x5eed1234;
+// Size of each chunk file served to the browser. This is the only place it is set.
+const CHUNK_SIZE = 64 * 1024;
 const OUT = new URL('./web/db/', import.meta.url);
+const BUILD = new URL('./build/', import.meta.url);
 
 function mulberry32(a) {
   return () => {
@@ -47,6 +52,7 @@ const sqlite3 = await sqlite3InitModule();
 const { capi } = sqlite3;
 const data = generate(mulberry32(SEED));
 fs.mkdirSync(OUT, { recursive: true });
+fs.mkdirSync(BUILD, { recursive: true });
 
 for (const pageSize of PAGE_SIZES) {
   const db = new sqlite3.oo1.DB(':memory:');
@@ -69,24 +75,27 @@ for (const pageSize of PAGE_SIZES) {
   });
   db.exec('VACUUM');
   const bytes = capi.sqlite3_js_db_export(db.pointer);
-  const file = new URL(`fixture-${pageSize / 1024}k.db`, OUT);
+  const name = `fixture-${pageSize / 1024}k`;
+  const file = new URL(`${name}.db`, BUILD);
   fs.writeFileSync(file, bytes);
+
+  const dir = new URL(`${name}/`, OUT);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir);
+  const chunkCount = Math.ceil(bytes.length / CHUNK_SIZE);
+  for (let i = 0; i < chunkCount; i++) {
+    fs.writeFileSync(new URL(chunkFileName(i), dir), bytes.subarray(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE));
+  }
+  fs.writeFileSync(new URL('manifest.json', dir),
+    JSON.stringify({ size: bytes.length, chunkSize: CHUNK_SIZE, chunkCount, pageSize }, null, 2) + '\n');
 
   const depth = db.selectArrays(`
     SELECT name, max(length(path) - length(replace(path, '/', ''))) AS levels
     FROM dbstat WHERE name IN ('a', 'a_name', 'b', 'sqlite_autoindex_b_1', 'a_fts_data')
     GROUP BY name ORDER BY name`);
   console.log(`${file.pathname}: ${bytes.length} bytes, page_size ${db.selectValue('PRAGMA page_size')},`,
-    `header bytes 18/19 = ${bytes[18]}/${bytes[19]}`);
+    `header bytes 18/19 = ${bytes[18]}/${bytes[19]}, ${chunkCount} chunks of ${CHUNK_SIZE} bytes`);
   console.log('  B-tree levels:', Object.fromEntries(depth));
-  db.close();
-}
-
-// A small database for check 6, where the server ignores Range and returns the whole file.
-{
-  const db = new sqlite3.oo1.DB(':memory:');
-  db.exec('CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO a VALUES (1, \'one\'), (2, \'two\');');
-  fs.writeFileSync(new URL('tiny.db', OUT), capi.sqlite3_js_db_export(db.pointer));
   db.close();
 }
 

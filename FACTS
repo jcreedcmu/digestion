@@ -71,3 +71,12 @@ fixtures got 206 with the requested length, a matching `Content-Range`, and no
 `Content-Encoding`, and all targeted queries matched the expected rows in the
 browser. A missing path returns a 404 (about 9 KiB HTML), which the VFS turns into
 `disk I/O error`.
+
+Response details from one full run of the test page (192 range requests):
+- HTTP/2; `Cache-Control: max-age=600`; an `ETag` and a `Last-Modified` that reflect the deploy.
+- Per request: median 25 ms, max 604 ms.
+- Data fetched for all targeted tests: 477 KiB of the 72 MiB 4 KB-page file (0.65%),
+  3073 KiB of the 71 MiB 64 KB-page file (4.2%).
+
+Because of `max-age=600`, a repeat run within 10 minutes can be served from the browser
+cache, and a client could mix pages from two deploys during that window.

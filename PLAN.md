@@ -4,6 +4,8 @@
 
 Can the unmodified official SQLite WASM package open and query a database whose bytes arrive only through a virtual filesystem (VFS) that we wrote ourselves, with no changes to SQLite and no special server headers?
 
+The intended use is a database too large to download, queried with targeted lookups that each touch a small part of it. The browser stages therefore never read the whole file: every query is a targeted one, and nothing downloads the database in full.
+
 This is a feasibility check on synthetic data. It does not try to show that the approach is fast enough, or that it suits any particular application; those questions only matter if this experiment passes.
 
 ## Hypotheses
@@ -89,8 +91,7 @@ A fixed set of queries covering the common access paths. It is used for both the
 | 5 | Join one row of `a` to its rows in `b` | Index-driven join across two B-trees |
 | 6 | Aggregate `b` grouped by its first key column, over a key range | Ordered scan of an index range |
 | 7 | Full-text match on a single term | FTS5 shadow tables and blob reads |
-| 8 | Sort a few thousand rows of `a` by the unindexed column | Sorting without an index, which needs temporary storage |
-| 9 | Count all rows of `b` | Sequential scan of a whole B-tree |
+| 8 | Sort about a hundred rows of `a` by the unindexed column | Sorting without an index, which needs temporary storage |
 
 Query 8 is included because the VFS refuses temporary files. It confirms that SQLite keeps temporary storage in memory in this build, or shows that a setting such as `PRAGMA temp_store = memory` is needed.
 
@@ -98,7 +99,8 @@ Query 8 is included because the VFS refuses temporary files. It confirms that SQ
 
 | Checks | Stages |
 |---|---|
-| 1 to 5 | All three |
+| 1, 2, 4, 5 | All three |
+| 3 | Stage 1 only, because it reads every page |
 | 6 | Stage 2 only, because it needs a server we can configure to ignore `Range` |
 | 7 and 8 | Stages 2 and 3 |
 | 9 | Stage 3 only |
@@ -106,12 +108,12 @@ Query 8 is included because the VFS refuses temporary files. It confirms that SQ
 | # | Check | Passes when |
 |---|---|---|
 | 1 | Register the VFS and open the database | Our VFS appears in SQLite's list of VFSes, and a read-only immutable open succeeds |
-| 2 | Return the same results as a standard open | Every query in the set returns identical rows through our VFS and through the same file loaded into memory the standard way |
+| 2 | Return the same results as a standard open | In stage 1, every query in the set returns identical rows through our VFS and through the same file loaded into memory the standard way. Stage 1 saves those rows, and stages 2 and 3 compare against the saved rows |
 | 3 | Pass a whole-file integrity check | `PRAGMA integrity_check` returns `ok` through our VFS |
 | 4 | Refuse writes cleanly | An attempted `CREATE TABLE` fails with a read-only error |
 | 5 | Handle backend failure gracefully | A read that throws surfaces as an SQLite I/O error, and the same connection answers a query correctly once the backend works again |
 | 6 | Handle server ignoring `Range` gracefully | A `200` response to a range request is reported as an error and is not used as page data |
-| 7 | Work without special server headers | The page reports that it is not cross-origin isolated, and a main-thread timer keeps firing while the worker is blocked in a query |
+| 7 | Work without special server headers | The page reports that it is not cross-origin isolated, and a main-thread timer keeps firing while the worker is blocked in a series of point lookups |
 | 8 | Work in all three major browsers | Every other check that applies to the stage passes in current Chrome, Firefox and Safari |
 | 9 | Read byte ranges from GitHub Pages | Every range request for the database gets a `206` response with the requested length, a correct `Content-Range` header, and no `Content-Encoding` header |
 
@@ -132,6 +134,7 @@ These are noted as inputs to any later performance work. They do not affect pass
 
 - Lines of code in the VFS, excluding comments and blank lines.
 - Backend reads per query on a fresh connection, for each page size.
+- Bytes fetched over HTTP in a whole browser run, as a fraction of the database file size.
 - Download size of the SQLite WASM engine.
 - Time from worker start to engine ready.
 - From stage 3: the HTTP version, the `Cache-Control`, `ETag` and `Last-Modified` headers on database responses, and the typical time per range request.

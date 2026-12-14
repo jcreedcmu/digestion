@@ -1,0 +1,63 @@
+=== Which @sqlite.org/sqlite-wasm version does this project pin, and what SQLite does it contain?
+@id: sqlite-wasm-version
+@tag: sqlite-wasm, versions
+
+`@sqlite.org/sqlite-wasm@3.54.1-build1` (exact pin in package.json), SQLite 3.54.1
+(2026-10-16). Under Node the package resolves to `dist/node.mjs`, in browsers to
+`dist/index.mjs`. Both share `dist/sqlite3.wasm` (879084 bytes uncompressed).
+
+=== Which compile options matter for a custom read-only VFS in the stock sqlite-wasm build?
+@id: sqlite-wasm-compile-options
+@tag: sqlite-wasm, vfs
+
+From `sqlite3_compileoption_get` on 3.54.1:
+- `TEMP_STORE=2`: temp storage defaults to memory (a `PRAGMA temp_store` can still override it).
+- `ENABLE_FTS5` is on.
+- `DEFAULT_PAGE_SIZE=8192`, `MAX_PAGE_SIZE=65536`.
+- `THREADSAFE=0`, `USE_URI`, `OMIT_LOAD_EXTENSION`.
+
+=== What JS VFS API does the stock sqlite-wasm build expose?
+@id: sqlite-wasm-vfs-api
+@tag: sqlite-wasm, vfs
+
+`sqlite3.vfs.installVfs` exists, along with the struct wrappers
+`sqlite3.capi.sqlite3_vfs`, `sqlite3_io_methods` and `sqlite3_file`, and
+`sqlite3.capi.sqlite3_js_vfs_list()`. Under Node the built-in VFS list is
+`unix-none, memdb, kvvfs, unix-excl, unix-dotfile, unix`.
+
+=== How do you register a JavaScript VFS on stock sqlite-wasm, and what are the gotchas?
+@id: sqlite-wasm-js-vfs-recipe
+@tag: sqlite-wasm, vfs
+
+Pattern copied from the package's own OPFS VFS (see `web/vfs.js`): `new capi.sqlite3_vfs()` and
+`new capi.sqlite3_io_methods()`, set `$iVersion` (vfs 2, io 1), `$szOsFile = capi.sqlite3_file.structInfo.sizeof`,
+`$mxPathname`, `$zName = wasm.allocCString(name)`, copy `$xRandomness`/`$xSleep` from
+`capi.sqlite3_vfs_find(null)`, then `sqlite3.vfs.installVfs({io:{struct,methods}, vfs:{struct,methods}})`.
+In xOpen, set `new capi.sqlite3_file(pFile).$pMethods = io.pointer`.
+Gotchas: xRead's offset arrives as a BigInt (`Number(offset64)`); `wasm.allocFromTypedArray`
+rejects a Node `Buffer` (wrap it in a plain `Uint8Array`). Open with
+`new oo1.DB({filename: 'file:x.db?immutable=1', flags: 'r', vfs: name})`.
+
+=== Does SQLite open temp files through a read-only custom VFS for an in-memory-sized ORDER BY?
+@id: sqlite-wasm-temp-store
+@tag: sqlite-wasm, vfs
+
+No. With the stock build (`TEMP_STORE=2`), sorting ~3000 rows of `a` by an unindexed column
+caused no xOpen calls for non-main files, so no `PRAGMA temp_store` was needed. Not tested
+for sorts larger than the page cache.
+
+=== How many backend reads do the PLAN.md queries take on a fresh connection?
+@id: digestion-read-counts
+@tag: digestion, performance
+
+150k rows in `a`, ~450k in `b`, no caching in the VFS, counts include open + schema load:
+
+| page | q1 | q2 | q3 | q4 | q5 | q6 | q7 | q8 |
+|---|---|---|---|---|---|---|---|---|
+| 4 KB  | 1 | 4 | 11 | 24 | 10 | 19 | 11 | 10 |
+| 64 KB | 1 | 3 | 3  | 15 | 7  | 6  | 6  | 3  |
+
+Before the suite was trimmed, sorting 3000 rows (q8) took 198 / 14 reads and
+`count(*)` over all of `b` took 1479 / 94.
+
+Fixtures are ~75 MB each; 4 KB trees are 3 levels deep, 64 KB trees 2.

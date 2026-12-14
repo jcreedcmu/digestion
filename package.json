@@ -1,0 +1,25 @@
+{
+  "name": "digestion",
+  "version": "1.0.0",
+  "description": "for now, validating some assumptions about sqlite",
+  "scripts": {
+    "test": "node stage1.mjs",
+    "copy-engine": "mkdir -p web/sqlite-wasm && cp node_modules/@sqlite.org/sqlite-wasm/dist/index.mjs node_modules/@sqlite.org/sqlite-wasm/dist/sqlite3.wasm web/sqlite-wasm/",
+    "build": "node build-fixture.mjs && node stage1.mjs && npm run copy-engine"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jcreedcmu/digestion.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/jcreedcmu/digestion/issues"
+  },
+  "homepage": "https://github.com/jcreedcmu/digestion#readme",
+  "dependencies": {
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1"
+  }
+}

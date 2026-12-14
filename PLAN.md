@@ -1,0 +1,162 @@
+# Experiment: stock SQLite WASM with a minimal custom VFS
+
+## Question
+
+Can the unmodified official SQLite WASM package open and query a database whose bytes arrive only through a virtual filesystem (VFS) that we wrote ourselves, with no changes to SQLite and no special server headers?
+
+This is a feasibility check on synthetic data. It does not try to show that the approach is fast enough, or that it suits any particular application; those questions only matter if this experiment passes.
+
+## Hypotheses
+
+1. The official package (`@sqlite.org/sqlite-wasm`) lets us register a VFS written entirely in JavaScript.
+2. A read-only VFS that is sufficient for querying fits in under 300 lines of JavaScript.
+3. SQLite's synchronous I/O calls can be satisfied in a browser by a blocking HTTP range request made from a Web Worker, against a plain static file server.
+4. GitHub Pages serves byte ranges of the database file correctly and without compression, so the same code works there unchanged.
+
+## Structure
+
+The VFS is kept separate from the source of the bytes. The VFS is given a *backend* with two synchronous functions:
+
+| Function | Returns |
+|---|---|
+| `size()` | Total size of the database file in bytes |
+| `read(offset, length)` | Up to `length` bytes starting at `offset` |
+
+The VFS itself contains no networking code. This split lets the experiment run in three stages, each isolating a different risk.
+
+| Stage | Environment | Backend | Risk it isolates |
+|---|---|---|---|
+| 1 | Node, no network | Synchronous read from a local file | Can we register a JavaScript VFS on the stock build, and is our VFS correct? |
+| 2 | Browser Web Worker, local static server | Blocking `XMLHttpRequest` with a `Range` header | Does the synchronous bridge work in real browsers against a plain static server? |
+| 3 | Browser Web Worker, GitHub Pages | The stage 2 backend, unchanged | Does a real static host serve the ranges we need? |
+
+Reading the outcome:
+
+- Stage 1 fails: the problem is the VFS registration API or our VFS code.
+- Stage 1 passes and stage 2 fails: the problem is the browser bridge, not SQLite or the VFS.
+- Stages 1 and 2 pass and stage 3 fails: the problem is the host's handling of range requests, not our code.
+
+Stage 3 uses the same page, worker, VFS and backend as stage 2. Only the URL of the database changes.
+
+## Fixture
+
+A synthetic database, built with the same stock SQLite WASM build that will later read it.
+
+**Schema**
+
+- Table `a`: an integer primary key, a text column with a secondary index, a numeric column with no index, and a longer text column.
+- Table `b`: a composite primary key whose first column refers to rows of `a`, giving several `b` rows per `a` row.
+- One FTS5 full-text index over the longer text column of `a`, with the default tokenizer.
+
+**Requirements**
+
+- Enough rows that the table and index B-trees are at least three levels deep at the smallest page size. A few hundred thousand rows in `a` is sufficient.
+- Generated from a fixed random seed, so that runs are repeatable.
+- Written in rollback-journal mode, not WAL, and vacuumed before use.
+- Produced at two page sizes (for example 4 KB and 64 KB), to cover both deep and shallow trees.
+- Each database file under 100 MB, GitHub's limit for a single file in a repository. This caps the row count.
+
+## VFS under test
+
+**Behaviour**
+
+- Opens only the main database file. Requests to open journal, WAL or temporary files are refused.
+- Reports that no journal or WAL file exists.
+- Serves reads from the backend. A read past the end of the file is zero-filled and reported as a short read.
+- Refuses every write, truncate and delete.
+- Treats locking and sync calls as no-ops.
+- Declares the file immutable.
+- Converts an exception thrown by the backend into an SQLite I/O error.
+
+**Usage**
+
+- The database is opened read-only with the `immutable=1` URI parameter and the name of our VFS.
+
+**Excluded from the VFS for this experiment**
+
+- Caching, read-ahead and chunked files.
+
+## Query set
+
+A fixed set of queries covering the common access paths. It is used for both the correctness check and the read counts.
+
+| # | Query | Access path exercised |
+|---|---|---|
+| 1 | Count the entries in the schema table | Open and schema load only |
+| 2 | Fetch one row of `a` by primary key | Point lookup in a table B-tree |
+| 3 | Fetch a short range of `a` by primary key | Range scan across adjacent leaf pages |
+| 4 | Fetch rows of `a` by the indexed text column | Secondary index lookup followed by table lookup |
+| 5 | Join one row of `a` to its rows in `b` | Index-driven join across two B-trees |
+| 6 | Aggregate `b` grouped by its first key column, over a key range | Ordered scan of an index range |
+| 7 | Full-text match on a single term | FTS5 shadow tables and blob reads |
+| 8 | Sort a few thousand rows of `a` by the unindexed column | Sorting without an index, which needs temporary storage |
+| 9 | Count all rows of `b` | Sequential scan of a whole B-tree |
+
+Query 8 is included because the VFS refuses temporary files. It confirms that SQLite keeps temporary storage in memory in this build, or shows that a setting such as `PRAGMA temp_store = memory` is needed.
+
+## Checks
+
+| Checks | Stages |
+|---|---|
+| 1 to 5 | All three |
+| 6 | Stage 2 only, because it needs a server we can configure to ignore `Range` |
+| 7 and 8 | Stages 2 and 3 |
+| 9 | Stage 3 only |
+
+| # | Check | Passes when |
+|---|---|---|
+| 1 | Register the VFS and open the database | Our VFS appears in SQLite's list of VFSes, and a read-only immutable open succeeds |
+| 2 | Return the same results as a standard open | Every query in the set returns identical rows through our VFS and through the same file loaded into memory the standard way |
+| 3 | Pass a whole-file integrity check | `PRAGMA integrity_check` returns `ok` through our VFS |
+| 4 | Refuse writes cleanly | An attempted `CREATE TABLE` fails with a read-only error |
+| 5 | Handle backend failure gracefully | A read that throws surfaces as an SQLite I/O error, and the same connection answers a query correctly once the backend works again |
+| 6 | Handle server ignoring `Range` gracefully | A `200` response to a range request is reported as an error and is not used as page data |
+| 7 | Work without special server headers | The page reports that it is not cross-origin isolated, and a main-thread timer keeps firing while the worker is blocked in a query |
+| 8 | Work in all three major browsers | Every other check that applies to the stage passes in current Chrome, Firefox and Safari |
+| 9 | Read byte ranges from GitHub Pages | Every range request for the database gets a `206` response with the requested length, a correct `Content-Range` header, and no `Content-Encoding` header |
+
+**Stage 2 server**
+
+- A bare static file server that supports range requests and sends no COOP/COEP headers and no compression.
+- It has a switch that makes it ignore `Range`, used only for check 6.
+
+**Stage 3 deployment**
+
+- A public repository published with GitHub Pages, containing the test page, the worker, the VFS, the SQLite WASM package files and the database files.
+- No build step and no custom response headers; GitHub Pages does not allow setting them.
+- The page and the database are served from the same origin, so CORS is not involved.
+
+## Recorded but not judged
+
+These are noted as inputs to any later performance work. They do not affect pass or fail.
+
+- Lines of code in the VFS, excluding comments and blank lines.
+- Backend reads per query on a fresh connection, for each page size.
+- Download size of the SQLite WASM engine.
+- Time from worker start to engine ready.
+- From stage 3: the HTTP version, the `Cache-Control`, `ETag` and `Last-Modified` headers on database responses, and the typical time per range request.
+
+## Pass condition
+
+All nine checks pass, with a VFS of fewer than 300 lines.
+
+## Out of scope
+
+- Any application-specific schema, data or queries.
+- Latency targets and simulated network conditions.
+- Chunk caching, read-ahead and chunked database files.
+- Worker pools and concurrent queries.
+- Hosting providers other than GitHub Pages.
+- Cross-origin hosting of the database.
+- Version skew between deploys.
+- wa-sqlite and asynchronous VFS builds.
+
+## Outcomes and next steps
+
+| Outcome | Next step |
+|---|---|
+| Pass | Proceed to performance validation with application-shaped data: caching, page-size choice, worker pool, real hosts |
+| Stage 1 fails | Evaluate wa-sqlite, whose main purpose is JavaScript VFSes |
+| Stage 3 fails | Depending on the cause: change the file extension if the host compresses it, split the database into chunk files fetched whole, or test another host |
+| Stage 2 fails in one browser | Evaluate the alternatives for that browser: a SharedArrayBuffer bridge (needs COOP/COEP headers) or an asynchronous wa-sqlite build |
+| VFS exceeds 300 lines | Review which methods forced the growth before deciding whether the limit or the approach is wrong |

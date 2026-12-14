@@ -61,3 +61,13 @@ Before the suite was trimmed, sorting 3000 rows (q8) took 198 / 14 reads and
 `count(*)` over all of `b` took 1479 / 94.
 
 Fixtures are ~75 MB each; 4 KB trees are 3 levels deep, 64 KB trees 2.
+
+=== Does GitHub Pages serve correct byte ranges of a SQLite file for a sync-XHR VFS?
+@id: github-pages-ranges
+@tag: github-pages, http, vfs
+
+Yes (2026-12-14, deployed via Actions from `web/`): every range request for the `.db`
+fixtures got 206 with the requested length, a matching `Content-Range`, and no
+`Content-Encoding`, and all targeted queries matched the expected rows in the
+browser. A missing path returns a 404 (about 9 KiB HTML), which the VFS turns into
+`disk I/O error`.

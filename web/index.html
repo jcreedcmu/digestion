@@ -36,6 +36,7 @@
 </p>
 <script type="module">
   const FILES = ['fixture-4k.db', 'fixture-64k.db'];
+  const LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
   const params = await (await fetch('db/params.json')).json();
   const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
 
@@ -143,6 +144,10 @@
         }
       } else {
         const cell = document.getElementById(r.id);
+        if (r.action === 'norange' && !LOCAL) {
+          cell.innerHTML = '<span class="na">not applicable: needs serve.py on localhost (stage 2)</span>';
+          return;
+        }
         cell.innerHTML = '<span class="na">running…</span>';
         busyTicks = 0;
         const res = await call({ action: r.action, file: r.file });

@@ -120,3 +120,21 @@ Table: `CREATE VIRTUAL TABLE a_tri USING fts5(body, content='a', content_rowid='
 - `snippet()` highlights trigram matches oddly (e.g. `…sanene net…`).
 - Size on the fixture (150k rows, ~38 MiB table `a`): `a_tri_data` is 83 MiB, against 13 MiB for
   the word-based `a_fts_data`. The database grew from 72 to 157 MiB.
+
+=== Does FTS5 read a term's whole row list (doclist) eagerly, or seek within it lazily?
+@id: fts5-lazy-doclist
+@tag: sqlite-wasm, fts5, performance
+
+Lazily, with seeking by rowid. Measured on the 4 KB-page fixture (2026-12-14), counting distinct
+pages read through our VFS on a fresh connection (open + schema excluded):
+
+| query | a_fts `gunejo` (124k rows) | a_tri `" gu"` (145k rows) |
+|---|---|---|
+| whole list | 140 pages | 226 pages |
+| `AND rowid BETWEEN 77777 AND 77790` | 11 | 11 |
+| `AND rowid IN (5000, 60000, 140000)` | 13 | 13 |
+
+About 10 pages are fixed overhead; each further distinct rowid costs about one page. An AND of
+terms therefore costs roughly one page per candidate rowid in the common lists, not their full length.
+Caveat: the synthetic data has no rare terms (rarest word in 330 rows, rarest trigram in
+13,125), and seeking to 330 scattered rowids touches most of a 140-page list anyway.

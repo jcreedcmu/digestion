@@ -80,3 +80,29 @@ Response details from one full run of the test page (192 range requests):
 
 Because of `max-age=600`, a repeat run within 10 minutes can be served from the browser
 cache, and a client could mix pages from two deploys during that window.
+
+=== Does the browser HTTP cache serve repeated Range requests to GitHub Pages?
+@id: browser-cache-range-requests
+@tag: github-pages, http, caching, vfs
+
+Not in Firefox (2026-12-14). Repeated
+sync-XHR range requests for the same bytes of a `.db` file on GitHub Pages all went to the
+network, even though responses carry `Cache-Control: max-age=600` and a strong `ETag`.
+Query 4 took about 500 ms (24 requests at ~20-25 ms) on both cold and warm runs.
+Any caching has to be done by our own code (a page cache in the worker, or the Cache API /
+OPFS), not by relying on the HTTP cache. Chrome and Safari are untested.
+
+=== Why are some range requests to GitHub Pages much slower than the ~25 ms median?
+@id: github-pages-cold-first-request
+@tag: github-pages, http, performance, caching
+
+They are misses in GitHub's CDN (Fastly). In Firefox (2026-12-14), the slow requests had
+`X-Cache: MISS` in their response headers and the fast ones `X-Cache: HIT`. Firefox's
+Network timings put all the extra time under "Waiting", not connection or TLS setup.
+Seen: the `bytes=0-0` size probes at 4000 ms and 900 ms just after a deploy, and later a
+slow `bytes=0-99` (SQLite's header read when a connection opens) at the start of a query
+run after a pause. Which ranges miss, and why a range already requested can miss again,
+is not yet worked out (possibly edge cache expiry, since responses carry `max-age=600`, or
+requests reaching different cache nodes). Also check `X-Served-By`, `X-Cache-Hits` and
+`Age` when investigating.
+

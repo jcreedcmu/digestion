@@ -1,5 +1,6 @@
 // Builds the synthetic databases with the stock SQLite WASM build and writes each one,
-// for the browser, as web/db/<name>/manifest.json plus fixed-size chunk files.
+// for the browser, as web/db/<name>/manifest.json plus fixed-size chunk files. Also writes two
+// small page-local databases, web/db/local-{1,2}.db, that the browser downloads whole.
 // The example queries in web/index.html use values that exist in this data
 // (N = 150000 rows in a, fixed seed).
 import fs from 'node:fs';
@@ -83,4 +84,27 @@ for (const pageSize of PAGE_SIZES) {
   }
   fs.writeFileSync(new URL('manifest.json', dir), JSON.stringify({ size: bytes.length, chunkSize: CHUNK_SIZE, pageSize }) + '\n');
   console.log(`${dir.pathname}: ${bytes.length} bytes, page size ${pageSize}, ${chunkCount} chunks of ${CHUNK_SIZE} bytes`);
+}
+
+// Small databases standing in for the data that ships with one page of an app. The browser
+// downloads each one whole and attaches it in memory. c.a_id refers to rows of a in the
+// chunked databases above.
+const LOCAL_TAGS = ['amber', 'birch', 'cedar', 'dune', 'ember', 'fern', 'grove', 'heath'];
+for (const [n, seed] of [[1, 0x10ca1001], [2, 0x10ca1002]]) {
+  const rand = mulberry32(seed);
+  const ids = new Set();
+  while (ids.size < 200) ids.add(1 + Math.floor(rand() * N));
+  const db = new sqlite3.oo1.DB(':memory:');
+  db.exec('CREATE TABLE c (a_id INTEGER PRIMARY KEY, tag TEXT NOT NULL); CREATE INDEX c_tag ON c(tag);');
+  db.transaction(() => {
+    const s = db.prepare('INSERT INTO c VALUES (?, ?)');
+    for (const id of ids) s.bind([id, LOCAL_TAGS[Math.floor(rand() * LOCAL_TAGS.length)]]).stepReset();
+    s.finalize();
+  });
+  db.exec('VACUUM');
+  const bytes = sqlite3.capi.sqlite3_js_db_export(db.pointer);
+  db.close();
+  const file = new URL(`local-${n}.db`, OUT);
+  fs.writeFileSync(file, bytes);
+  console.log(`${file.pathname}: ${bytes.length} bytes`);
 }

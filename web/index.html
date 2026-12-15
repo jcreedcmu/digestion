@@ -12,36 +12,53 @@
 </style>
 <h1>SQLite over static chunk files</h1>
 <p class="note">
-  The stock SQLite WASM engine runs in a Web Worker with a read-only VFS whose pages come from fixed-size chunk
-  files, fetched one at a time as queries need them. Each database is about 72 MiB; a targeted query reads a
-  small part of it. SQLite keeps pages it has read in its own cache, so repeating a query may fetch nothing.
-  Tables: <code>a(id, name, score, body)</code> with an index on <code>name</code>,
+  The stock SQLite WASM engine runs in a Web Worker on one connection whose <code>main</code> database is empty and
+  in memory. Two kinds of database can be attached to it. A <em>remote</em> database (about 160 MiB) is attached with
+  ordinary <code>ATTACH</code> SQL naming one of our read-only VFSes, <code>fixture-64k</code> or <code>fixture-4k</code>
+  (64 KB or 4 KB pages). Its pages come from fixed-size chunk files, fetched as queries need them, and SQLite keeps the
+  pages it has read in its own cache. A <em>local</em> database (a few KiB, standing in for the data that ships with
+  one page of an app) is attached with the dot-command <code>.deserialize &lt;schema&gt; &lt;url&gt;</code>, which
+  downloads it whole and holds it in memory, read-only.
+</p>
+<p class="note">
+  Remote tables: <code>a(id, name, score, body)</code> with an index on <code>name</code>,
   <code>b(a_id, seq, qty, note)</code>, and two full-text indexes on <code>a.body</code>: <code>a_fts</code> (whole words) and <code>a_tri</code> (trigrams: any substring of 3+ characters).
+  Local table: <code>c(a_id, tag)</code> with an index on <code>tag</code>; <code>a_id</code> refers to <code>a.id</code>.
+  The two local databases hold different rows.
+  The examples start with nothing attached; run them in order from the top. To check that the remote cache survives
+  a page change, run a remote query, run the two swap steps, and run the remote query again.
 </p>
-<p>
-  <label>Database <select id="db">
-    <option value="fixture-4k">4 KB pages (deeper trees)</option>
-    <option value="fixture-64k">64 KB pages</option>
-  </select></label>
-  <label>Example <select id="example"></select></label>
-</p>
+<p><label>Example <select id="example"></select></label></p>
 <textarea id="sql" rows="5" spellcheck="false"></textarea>
 <p><button id="run" disabled>Run</button> <span class="note">Ctrl+Enter</span> <span id="status" class="note">Loading engine…</span></p>
 <div id="out"></div>
 <script type="module">
   // The literal values match data that build-fixture.mjs generates.
+  const JOIN = "SELECT c.a_id, c.tag, a.name, a.score FROM c JOIN a ON a.id = c.a_id WHERE c.tag = 'cedar' ORDER BY c.a_id";
   const EXAMPLES = [
-    ['Tables and indexes', 'SELECT type, name, tbl_name FROM sqlite_schema ORDER BY name'],
-    ['Point lookup by primary key', 'SELECT * FROM a WHERE id = 55500'],
-    ['Short range by primary key', 'SELECT id, name FROM a WHERE id BETWEEN 75000 AND 75100 ORDER BY id'],
-    ['Secondary index lookup', "SELECT * FROM a WHERE name = 'gunejo ruru' ORDER BY id"],
-    ['Join', 'SELECT a.id, a.name, b.seq, b.qty, b.note FROM a JOIN b ON b.a_id = a.id WHERE a.id = 121500 ORDER BY b.seq'],
-    ['Grouped aggregate over a key range', 'SELECT a_id, count(*), sum(qty) FROM b WHERE a_id BETWEEN 15000 AND 15500 GROUP BY a_id ORDER BY a_id'],
-    ['Full-text search', "SELECT rowid, snippet(a_fts, 0, '[', ']', '…', 8) FROM a_fts WHERE a_fts MATCH 'guti' ORDER BY rowid LIMIT 50"],
-    ['Substring search (trigram index)', "SELECT rowid, snippet(a_tri, 0, '[', ']', '…', 8) FROM a_tri WHERE a_tri MATCH '\"vosanene neti k\"' ORDER BY rowid LIMIT 50"],
-    ['Sort by an unindexed column', 'SELECT id, score FROM a WHERE id BETWEEN 90000 AND 90100 ORDER BY score, id'],
-    ['Query plan', "EXPLAIN QUERY PLAN SELECT * FROM a WHERE name = 'gunejo ruru'"],
-    ['Write (refused: read-only)', 'CREATE TABLE z(x)'],
+    ['Attach the remote database', "ATTACH 'file:remote?vfs=fixture-64k&immutable=1' AS remote"],
+    ['Attach local database 1', '.deserialize local db/local-1.db'],
+    ['Attached databases', 'PRAGMA database_list'],
+    ['Tables and indexes in every schema',
+      "SELECT 'main' AS schema, type, name FROM main.sqlite_schema UNION ALL\n" +
+      "SELECT 'local', type, name FROM local.sqlite_schema UNION ALL\n" +
+      "SELECT 'remote', type, name FROM remote.sqlite_schema ORDER BY 1, 3"],
+    ['Local only', "SELECT * FROM c WHERE tag = 'cedar' ORDER BY a_id"],
+    ['Join local to remote', JOIN],
+    ['Join plan', `EXPLAIN QUERY PLAN ${JOIN}`],
+    ['Remote: point lookup by primary key', 'SELECT * FROM a WHERE id = 55500'],
+    ['Remote: short range by primary key', 'SELECT id, name FROM a WHERE id BETWEEN 75000 AND 75100 ORDER BY id'],
+    ['Remote: secondary index lookup', "SELECT * FROM a WHERE name = 'gunejo ruru' ORDER BY id"],
+    ['Remote: join', 'SELECT a.id, a.name, b.seq, b.qty, b.note FROM a JOIN b ON b.a_id = a.id WHERE a.id = 121500 ORDER BY b.seq'],
+    ['Remote: grouped aggregate over a key range', 'SELECT a_id, count(*), sum(qty) FROM b WHERE a_id BETWEEN 15000 AND 15500 GROUP BY a_id ORDER BY a_id'],
+    ['Remote: full-text search', "SELECT rowid, snippet(a_fts, 0, '[', ']', '…', 8) FROM a_fts WHERE a_fts MATCH 'guti' ORDER BY rowid LIMIT 50"],
+    ['Remote: substring search (trigram index)', "SELECT rowid, snippet(a_tri, 0, '[', ']', '…', 8) FROM a_tri WHERE a_tri MATCH '\"vosanene neti k\"' ORDER BY rowid LIMIT 50"],
+    ['Remote: sort by an unindexed column', 'SELECT id, score FROM a WHERE id BETWEEN 90000 AND 90100 ORDER BY score, id'],
+    ['Swap, step 1: detach local database', 'DETACH local'],
+    ['Swap, step 2: attach local database 2', '.deserialize local db/local-2.db'],
+    ['Write to main (allowed)', 'CREATE TABLE IF NOT EXISTS scratch(x)'],
+    ['Write to local (refused: read-only)', 'CREATE TABLE local.z(x)'],
+    ['Write to remote (refused: read-only)', 'CREATE TABLE remote.z(x)'],
   ];
 
   const $ = (id) => document.getElementById(id);
@@ -58,9 +75,9 @@
     $('run').disabled = false;
     const kib = (b) => `${(b / 1024).toFixed(0)} KiB`;
     const cdn = r.cdnHit || r.cdnMiss ? ` (CDN hit ${r.cdnHit}, miss ${r.cdnMiss})` : '';
-    $('status').textContent = `${r.error ? 'Error' : `${r.rowCount} rows`} · ${r.ms} ms · ${r.pageReads} page reads · ` +
+    $('status').textContent = `${r.error ? 'Error' : `${r.rowCount} rows`} · ${r.ms} ms · ${r.pageReads} remote page reads · ` +
       `${r.fetches} chunk fetches: ${r.browserCache} from browser cache, ${r.fetches - r.browserCache} from network${cdn} · ` +
-      `${kib(r.networkBytes)} downloaded`;
+      `${kib(r.networkBytes)} of chunks downloaded`;
     if (r.error) { $('out').innerHTML = `<p class="error">${esc(r.error)}</p>`; return; }
     const more = r.rowCount > r.rows.length ? `<p class="note">Showing the first ${r.rows.length} rows.</p>` : '';
     $('out').innerHTML = `<table><tr>${r.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr>` +
@@ -71,7 +88,7 @@
     if ($('run').disabled) return;
     $('run').disabled = true;
     $('status').textContent = 'Running…';
-    worker.postMessage({ db: $('db').value, sql: $('sql').value });
+    worker.postMessage({ sql: $('sql').value });
   }
   $('run').onclick = run;
   $('sql').onkeydown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) run(); };

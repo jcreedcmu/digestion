@@ -71,7 +71,7 @@ for (const pageSize of PAGE_SIZES) {
     sb.finalize();
     for (const t of ['a_fts', 'a_tri']) db.exec(`INSERT INTO ${t}(${t}) VALUES ('rebuild'); INSERT INTO ${t}(${t}) VALUES ('optimize');`);
   });
-  db.exec('VACUUM');
+  db.exec('ANALYZE; VACUUM');
   const bytes = sqlite3.capi.sqlite3_js_db_export(db.pointer);
   db.close();
 
@@ -101,7 +101,7 @@ for (const [n, seed] of [[1, 0x10ca1001], [2, 0x10ca1002]]) {
     for (const id of ids) s.bind([id, LOCAL_TAGS[Math.floor(rand() * LOCAL_TAGS.length)]]).stepReset();
     s.finalize();
   });
-  db.exec('VACUUM');
+  db.exec('ANALYZE; VACUUM');
   const bytes = sqlite3.capi.sqlite3_js_db_export(db.pointer);
   db.close();
   const file = new URL(`local-${n}.db`, OUT);

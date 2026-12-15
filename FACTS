@@ -138,3 +138,22 @@ About 10 pages are fixed overhead; each further distinct rowid costs about one p
 terms therefore costs roughly one page per candidate rowid in the common lists, not their full length.
 Caveat: the synthetic data has no rare terms (rarest word in 330 rows, rarest trigram in
 13,125), and seeking to 330 scattered rowids touches most of a 140-page list anyway.
+
+=== How do SQLite's page cache and the browser HTTP cache interact, and what does a browser-cache hit cost?
+@id: sqlite-page-cache-vs-browser-cache
+@tag: sqlite-wasm, vfs, performance, caching
+
+Repeating a query on the same connection makes 0 VFS reads: SQLite's page cache
+(16 MiB per attached database by default in this build) answers it, so the browser
+cache is never consulted. `PRAGMA shrink_memory` empties that cache between queries;
+the next run reads every page again through the VFS and the chunk fetches come from the
+browser HTTP cache. Measured in Firefox on localhost (64 KB pages and chunks), the
+local-to-remote join from the demo:
+
+    first run:                   21 page reads, 21 fetches from network, 32 ms
+    repeat:                       0 page reads, 0 fetches, 1 ms
+    after PRAGMA shrink_memory:  22 page reads, 22 from browser cache, 0 bytes, 22 ms
+
+So a browser-cache hit through a sync XHR costs about 1 ms per chunk (compare the
+~25 ms median network fetch on GitHub Pages in github-pages-ranges). The extra read
+after shrink_memory is presumably page 1, reread to check the schema cookie.

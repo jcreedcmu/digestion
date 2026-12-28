@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["frontend/src", "fake"]
+  "include": ["fake", "frontend/src/format", "frontend/src/data/chunks.ts", "frontend/src/data/connection.ts", "frontend/src/data/node.ts", "frontend/src/data/vfs.ts"]
 }

@@ -14,11 +14,13 @@ export type Connection = {
   globalReads(): number;
 };
 
-export function openConnection(sqlite3: Sqlite3Static, fetchChunk: (i: number) => Uint8Array): Connection {
+// Each connection in one process needs its own `vfsName`.
+export function openConnection(sqlite3: Sqlite3Static, fetchChunk: (i: number) => Uint8Array,
+  vfsName: string = GLOBAL_VFS): Connection {
   const backend = chunkedBackend(fetchChunk);
-  installReadOnlyVfs(sqlite3, GLOBAL_VFS, backend);
+  installReadOnlyVfs(sqlite3, vfsName, backend);
   const db = new sqlite3.oo1.DB(':memory:');
-  db.exec(`ATTACH 'file:global?vfs=${GLOBAL_VFS}&immutable=1' AS global`);
+  db.exec(`ATTACH 'file:global?vfs=${vfsName}&immutable=1' AS global`);
   return { sqlite3, db, globalReads: () => backend.reads };
 }
 

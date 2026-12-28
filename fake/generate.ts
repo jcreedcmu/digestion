@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Database } from '@sqlite.org/sqlite-wasm';
 import { splitIntoChunks } from '../frontend/src/data/chunks.ts';
+import { nameTokens } from '../frontend/src/format/names.ts';
 import { initSqlite } from '../frontend/src/data/node.ts';
 import { checkFormat } from '../frontend/src/format/check.ts';
 import { nameId } from '../frontend/src/format/ids.ts';
@@ -359,10 +360,6 @@ async function main() {
   console.log(`wrote ${args.out}; checkFormat found no problems`);
 }
 
-// Name tokens for identifier search: split on '.', '_' and lowerCamelCase boundaries.
-function nameTokens(name: string): string {
-  return name.split(/[._]/).flatMap((p) => p.split(/(?<=[\p{Ll}\p{N}])(?=\p{Lu})/u)).filter(Boolean).join(' ');
-}
 
 function gitRev(src: string): string {
   try {

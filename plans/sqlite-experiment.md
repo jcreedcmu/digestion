@@ -1,3 +1,5 @@
+status: implemented
+
 # Experiment: stock SQLite WASM with a minimal custom VFS
 
 ## Question

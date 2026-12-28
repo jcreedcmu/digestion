@@ -4,7 +4,9 @@
   "description": "for now, validating some assumptions about sqlite",
   "scripts": {
     "copy-engine": "mkdir -p web/sqlite-wasm && cp node_modules/@sqlite.org/sqlite-wasm/dist/index.mjs node_modules/@sqlite.org/sqlite-wasm/dist/sqlite3.wasm web/sqlite-wasm/",
-    "build": "node build-fixture.mjs && npm run copy-engine"
+    "build": "node build-fixture.mjs && npm run copy-engine",
+    "typecheck": "tsc -p .",
+    "fake": "node fake/generate.ts"
   },
   "repository": {
     "type": "git",
@@ -20,5 +22,9 @@
   "homepage": "https://github.com/jcreedcmu/digestion#readme",
   "dependencies": {
     "@sqlite.org/sqlite-wasm": "3.54.1-build1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }

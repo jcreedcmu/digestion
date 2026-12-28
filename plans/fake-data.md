@@ -1,4 +1,4 @@
-status: draft
+status: implemented
 
 # Fake data generator
 
@@ -17,7 +17,7 @@ The generator only needs to handle the common case well. Declarations it cannot 
 A directory of Lean source files, for example a checkout of Mathlib restricted to a few subdirectories:
 
 ```
-npx tsx fake/generate.ts --src ~/mathlib4 --include Mathlib/Order Mathlib/Algebra/Group Mathlib/Logic --out web/fake-d
+node fake/generate.ts --src ~/mathlib4 --include Mathlib/Order Mathlib/Algebra/Group Mathlib/Logic --out web/fake-d
 ```
 
 ## Extraction

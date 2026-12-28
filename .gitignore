@@ -1,3 +1,4 @@
 node_modules/
 web/db/
 web/sqlite-wasm/
+web/fake-d/

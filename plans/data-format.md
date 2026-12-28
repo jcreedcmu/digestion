@@ -157,10 +157,10 @@ Docstrings are stored as written. Code spans in backticks that name a declaratio
 ```sql
 CREATE TABLE doc_link (
   decl_id INTEGER NOT NULL,         -- declaration whose docstring this is (0 for module_doc)
-  start INTEGER NOT NULL,           -- UTF-16 offsets into the docstring
-  end INTEGER NOT NULL,
+  start_offset INTEGER NOT NULL,    -- UTF-16 offsets into the docstring
+  end_offset INTEGER NOT NULL,
   target_id INTEGER NOT NULL,
-  PRIMARY KEY (decl_id, start)
+  PRIMARY KEY (decl_id, start_offset)
 ) WITHOUT ROWID;
 ```
 

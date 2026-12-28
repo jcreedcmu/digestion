@@ -1,5 +1,11 @@
 status: not implemented
 
+Detailed plans:
+
+- `data-format.md`: the files the backend produces and the frontend reads, with their schemas.
+- `frontend.md`: the web application, its query module and command-line access.
+- `fake-data.md`: a generator of realistic fake data, for building the frontend before the backend exists.
+
 ## general design
 
 The main goal is to facilitate *specification review* and *understanding* of large Lean developments.
